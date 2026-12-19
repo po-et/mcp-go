@@ -1,0 +1,44 @@
+name: Verify the client failure separately on main and the idle fix
+on:
+  push:
+    branches: ['verify/initialize-idle-*']
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: github.repository == 'po-et/mcp-go'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the exact source
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD:server/streamable_http.go HEAD:server/streamable_http_test.go
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Compare the same OAuth test twice per process
+        run: |
+          candidate=$(git rev-parse HEAD)
+          base=$(git rev-parse HEAD^)
+          test "$candidate" = "601317b5d9bf6e7f73cd9002c75fe88d77d284b3"
+          test "$base" = "1b8c137ca5809be7e9f7d88d120b8aaec1f3a587"
+          git diff --exit-code "$base" "$candidate" -- client
+          for version in "$base" "$candidate"; do
+            git switch --detach "$version"
+            echo "CLIENT_CONTROL $version"
+            output="$RUNNER_TEMP/test-$version.log"
+            status=0
+            go test -race -v -run '^TestNewOAuthStreamableHttpClient_WithSession$' -count=2 ./client >"$output" 2>&1 || status=$?
+            cat "$output"
+            test "$status" = 1
+            test "$(grep -c '^--- PASS: TestNewOAuthStreamableHttpClient_WithSession ' "$output")" = 1
+            test "$(grep -c '^--- FAIL: TestNewOAuthStreamableHttpClient_WithSession ' "$output")" = 1
+            grep -q 'response ID mismatch: got int64:1, want int64:2' "$output"
+            if grep -q 'WARNING: DATA RACE' "$output"; then exit 1; fi
+          done
+          echo "Same isolated ID mismatch reproduced on both revisions."
