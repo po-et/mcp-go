@@ -1,0 +1,129 @@
+name: Verify session lifetime during initialization
+on:
+  push:
+    branches: ['verify/initialize-idle-*']
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: github.repository == 'po-et/mcp-go'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the exact source
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD:server/streamable_http.go HEAD:server/streamable_http_test.go
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Formatting and code generation
+        run: |
+          test -z "$(gofmt -l server/streamable_http{,_test}.go)"
+          go generate ./...
+          test -z "$(git status --porcelain)"
+      - name: Root race and HTTP regression
+        id: root
+        run: |
+          logfile="$RUNNER_TEMP/root.log"
+          status=0
+          go test -v -race ./... > "$logfile" 2>&1 || status=$?
+          grep -E '^--- (FAIL|PASS): TestStreamableHTTP_SessionIdleTTL|^--- FAIL:|^FAIL[[:space:]]|^ok[[:space:]]|WARNING: DATA RACE|^panic:|^# ' "$logfile" || true
+          if [ "$status" -ne 0 ]; then
+            grep -A14 '^--- FAIL:' "$logfile" || tail -40 "$logfile"
+            exit "$status"
+          fi
+      - name: OTel race
+        if: always()
+        working-directory: otel
+        run: go test -race ./...
+      - name: Check lint
+        if: always()
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.8
+      - name: Isolate pre-existing client failure if present
+        if: steps.root.outcome == 'failure'
+        run: |
+          if grep -q '^--- FAIL: TestNewOAuthStreamableHttpClient_WithSession ' "$RUNNER_TEMP/root.log"; then
+            go test -v -race ./client -run '^TestNewOAuthStreamableHttpClient_WithSession$'
+          fi
+      - name: Probe disconnect, DELETE, overlapping POST and no follow-up
+        if: always()
+        run: |
+          cat > server/idle_proof_test.go <<'EOF'
+          package server
+          
+          import (
+           "bytes"
+           "context"
+           "encoding/json"
+           "net/http"
+           "net/http/httptest"
+           "testing"
+           "testing/synctest"
+           "time"
+          
+           "github.com/stretchr/testify/require"
+          )
+          
+          func TestIdleProofLifecycle(t *testing.T) {
+           for _, operation := range []string{"disconnect", "delete", "ping-during-registration", "idle-without-ping"} {
+            t.Run(operation, func(t *testing.T) {
+             synctest.Test(t, func(t *testing.T) {
+              var srv *StreamableHTTPServer
+              var id string
+              send := func(method string, body []byte, sid string) *httptest.ResponseRecorder {
+               req := httptest.NewRequest(method,"/mcp",bytes.NewReader(body))
+               req.Header.Set("Content-Type","application/json")
+               if sid != "" { req.Header.Set(HeaderKeySessionID,sid) }
+               rec:=httptest.NewRecorder()
+               srv.ServeHTTP(rec,req)
+               return rec
+              }
+              ping:=[]byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+              hooks:=&Hooks{}
+              hooks.AddOnRegisterSession(func(_ context.Context,c ClientSession){
+               sid:=c.SessionID()
+               if operation=="delete" {
+                require.Equal(t,200,send("DELETE",nil,sid).Code)
+               }
+               if operation=="ping-during-registration" {
+                require.Equal(t,200,send("POST",ping,sid).Code)
+                time.Sleep(2500*time.Millisecond)
+               }
+              })
+              srv=NewStreamableHTTPServer(NewMCPServer("test","1.0",WithHooks(hooks)),WithStateful(true),WithSessionIdleTTL(time.Second),WithHTTPContextFunc(func(ctx context.Context,r *http.Request) context.Context {
+               if r.Header.Get(HeaderKeySessionID)=="" {
+                id=ClientSessionFromContext(ctx).SessionID()
+                if operation=="disconnect" {
+                 cancelled, cancel := context.WithCancel(ctx)
+                 cancel()
+                 return cancelled
+                }
+               }
+               return ctx
+              }))
+              defer func(){ _=srv.Shutdown(t.Context()) }()
+              body,err:=json.Marshal(initRequest); require.NoError(t,err)
+              send("POST",body,"")
+              require.NotEmpty(t,id)
+              _, tracked:=srv.sessionLastActive.Load(id)
+              require.Equal(t,operation!="delete",tracked)
+              if operation=="ping-during-registration"{ require.Equal(t,200,send("POST",ping,id).Code) }
+              time.Sleep(2300*time.Millisecond)
+              _,tracked=srv.sessionLastActive.Load(id)
+              require.False(t,tracked)
+              _,active:=srv.activeSessions.Load(id)
+              require.False(t,active)
+              require.Equal(t,404,send("POST",ping,id).Code)
+             })
+            })
+           }
+          }
+          EOF
+          go test -v -race -run '^TestIdleProofLifecycle$' ./server
