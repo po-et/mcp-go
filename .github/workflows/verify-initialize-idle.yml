@@ -1,0 +1,25 @@
+name: Verify session lifetime during initialization
+on:
+  push:
+    branches: ['verify/initialize-idle-*']
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: github.repository == 'po-et/mcp-go'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the exact source
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD HEAD:server/streamable_http.go HEAD:server/streamable_http_test.go
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Exercise HTTP initialization, ping and expiry
+        run: go test -v -race -count=1 -run '^TestStreamableHTTP_SessionIdleTTL' ./server
