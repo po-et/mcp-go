@@ -1,0 +1,46 @@
+name: Check root regression and allow codegen to select its required Go version
+on:
+  push:
+    branches: ['verify/initialize-idle-*']
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: github.repository == 'po-et/mcp-go'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Check the exact source
+        run: |
+          git switch --detach HEAD^
+          test "$(git rev-parse 'HEAD^{tree}')" = '4b3465db558e6c6b96e86bfc85e3008e061ebafd'
+          git rev-parse HEAD 'HEAD^{tree}' HEAD:client/oauth_session_test.go HEAD:server/streamable_http.go HEAD:server/streamable_http_test.go
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Formatting and code generation
+        run: |
+          test -z "$(gofmt -l server/streamable_http{,_test}.go)"
+          GOTOOLCHAIN=auto go generate ./...
+          test -z "$(git status --porcelain)"
+      - name: Root race and HTTP regression
+        if: always() && !cancelled()
+        id: root
+        run: |
+          logfile="$RUNNER_TEMP/root.log"
+          status=0
+          go test -v -race ./... > "$logfile" 2>&1 || status=$?
+          grep -E '^--- (FAIL|PASS): TestStreamableHTTP_SessionIdleTTL|^--- FAIL:|^FAIL[[:space:]]|^ok[[:space:]]|WARNING: DATA RACE|^panic:|^# ' "$logfile" || true
+          if [ "$status" = 0 ]; then
+            grep '^--- PASS: TestNewOAuthStreamableHttpClient_WithSession ' "$logfile"
+            grep '^--- PASS: TestStreamableHTTP_SessionIdleTTLAfterSlowInitialize ' "$logfile"
+          fi
+          if [ "$status" -ne 0 ]; then
+            grep -A14 '^--- FAIL:' "$logfile" || tail -40 "$logfile"
+            exit "$status"
+          fi
